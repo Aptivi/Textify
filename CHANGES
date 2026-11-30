@@ -1,10 +1,10 @@
-We've released this version to fix the sentence wrapper in cases where null chars occur.
+We've released this version to make Unicode lookups faster.
 
 ### Changes
 
 This release contains a variety of changes, including, but not limited to:
 
-- `[*]` General improvements and bug fixes
+- `[*]` Improved performance of Unicode lookups
 
 Review the commit history if you want to get a deep insight about the changes.
 
