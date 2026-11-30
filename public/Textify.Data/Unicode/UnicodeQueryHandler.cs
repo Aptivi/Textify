@@ -20,118 +20,74 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.IO.Compression;
-using System.Linq;
 using System.Xml;
 using Textify.Data.Tools;
 using Textify.General;
 using Textify.Data.Language;
 using Textify.Tools;
-using System.Text;
-using Newtonsoft.Json;
 
 namespace Textify.Data.Unicode
 {
     internal static class UnicodeQueryHandler
     {
-        static readonly Dictionary<UnicodeQueryType, List<(int, UnicodeCharInfo)>> cachedQueries = [];
-        static readonly Dictionary<UnicodeQueryType, (MemoryStream stream, Dictionary<int, long> indexes)> streams = [];
+        private const int MaxCachedPerType = 4096;
+        private static readonly object syncLock = new();
+        private static readonly Dictionary<UnicodeQueryType, Dictionary<int, UnicodeCharInfo>> cachedQueries = [];
+        private static readonly Dictionary<UnicodeQueryType, UnicodeChunkSource> sources = [];
 
-        internal static (MemoryStream stream, Dictionary<int, long> indexes) UnpackUnicodeDataToStream(UnicodeQueryType type)
+        private static UnicodeChunkSource GetSource(UnicodeQueryType type)
         {
-            if (streams.TryGetValue(type, out var stream))
+            if (sources.TryGetValue(type, out var source))
+                return source;
+
+            // Select the data type to get the chunk source
+            var dataType = type switch
             {
-                stream.stream.Seek(0, SeekOrigin.Begin);
-                return stream;
-            }    
-
-            // Select XML file based on type
-            Stream unicodeData;
-            Stream unicodeIndexes;
-            string xmlFile;
-            switch (type)
-            {
-                case UnicodeQueryType.Simple:
-                    unicodeData = DataInitializer.GetStreamFrom(DataType.UnicodeNoUnihan);
-                    unicodeIndexes = DataInitializer.GetStreamFrom(DataType.UnicodeNoUnihanIndex, "json");
-                    xmlFile = "ucd.nounihan.flat.xml";
-                    break;
-                case UnicodeQueryType.Unihan:
-                    unicodeData = DataInitializer.GetStreamFrom(DataType.UnicodeUnihan);
-                    unicodeIndexes = DataInitializer.GetStreamFrom(DataType.UnicodeUnihanIndex, "json");
-                    xmlFile = "ucd.unihan.flat.xml";
-                    break;
-                case UnicodeQueryType.Full:
-                    unicodeData = DataInitializer.GetStreamFrom(DataType.Unicode);
-                    unicodeIndexes = DataInitializer.GetStreamFrom(DataType.UnicodeIndex, "json");
-                    xmlFile = "ucd.all.flat.xml";
-                    break;
-                default:
-                    throw new ArgumentException(LanguageTools.GetLocalized("TEXTIFY_DATA_UNICODE_EXCEPTION_NOUNICODEQUERYTYPE"));
-            }
-
-            // Unpack the ZIP to stream
-            var archive = new ZipArchive(unicodeData, ZipArchiveMode.Read);
-            var archiveStream = archive.GetEntry(xmlFile).Open();
-            var memoryStream = new MemoryStream();
-            archiveStream.CopyTo(memoryStream);
-            memoryStream.Seek(0, SeekOrigin.Begin);
-            string indexesJson = new StreamReader(unicodeIndexes).ReadToEnd();
-            Dictionary<int, long>? indexes = JsonConvert.DeserializeObject<Dictionary<int, long>?>(indexesJson);
-            streams[type] = (memoryStream, indexes ?? []);
-
-            // Open the XML to stream
-            return streams[type];
+                UnicodeQueryType.Simple => DataType.UnicodeNoUnihan,
+                UnicodeQueryType.Unihan => DataType.UnicodeUnihan,
+                UnicodeQueryType.Full => DataType.Unicode,
+                _ => throw new ArgumentException(LanguageTools.GetLocalized("TEXTIFY_DATA_UNICODE_EXCEPTION_NOUNICODEQUERYTYPE")),
+            };
+            source = new UnicodeChunkSource(DataInitializer.GetStreamFrom(dataType, "bin"));
+            sources[type] = source;
+            return source;
         }
 
-        internal static UnicodeCharInfo Serialize(int charNum, UnicodeQueryType type)
-        {
-            return TrySerialize(charNum, type) ??
+        internal static UnicodeCharInfo Serialize(int charNum, UnicodeQueryType type) =>
+            TrySerialize(charNum, type) ??
                 throw new TextifyException(LanguageTools.GetLocalized("TEXTIFY_DATA_UNICODE_EXCEPTION_NOCHARINFONUMTYPE").FormatString(charNum, type.ToString()));
-        }
 
         internal static UnicodeCharInfo? TrySerialize(int charNum, UnicodeQueryType type)
         {
-            var stream = UnpackUnicodeDataToStream(type);
-            UnicodeCharInfo charInfo;
+            lock (syncLock)
+            {
+                // Try to get the cached query
+                if (!cachedQueries.TryGetValue(type, out var cache))
+                    cachedQueries[type] = cache = [];
+                if (cache.TryGetValue(charNum, out var cached))
+                    return cached;
 
-            // Generate the char info if needed
-            if (cachedQueries.ContainsKey(type) && cachedQueries[type].Any((tuple) => tuple.Item1 == charNum))
-            {
-                var infoList = cachedQueries[type];
-                foreach (var infoTuple in infoList)
-                    if (infoTuple.Item1 == charNum)
-                        return infoTuple.Item2;
-                return null;
-            }
-            else
-            {
-                if (!stream.indexes.TryGetValue(charNum, out var filePosition))
+                // Get the raw chunk for the selected character
+                var raw = GetSource(type).GetChunkFor(charNum);
+                if (raw is null || !UnicodeChunkFormat.TryGetEntry(raw, charNum, out int offset, out int length))
                     return null;
-                stream.stream.Seek(filePosition, SeekOrigin.Begin);
-                using var reader = XmlReader.Create(stream.stream);
-                if (!reader.SkipToNum(charNum))
+
+                // Make an XML reader from this chunk and get the character info
+                using var entry = new MemoryStream(raw, offset, length, writable: false);
+                using var reader = XmlReader.Create(entry, new XmlReaderSettings() { ConformanceLevel = ConformanceLevel.Fragment });
+                if (reader.MoveToContent() != XmlNodeType.Element || reader.Name != "char")
                     return null;
-                charInfo = ProcessInfo(reader);
-                if (cachedQueries.ContainsKey(type))
-                    cachedQueries[type].Add((charNum, charInfo));
-                else
-                    cachedQueries.Add(type, [(charNum, charInfo)]);
-            }
+                var charInfo = ProcessInfo(reader);
 
-            // Return the final result
-            return charInfo;
-        }
+                // Upper bound on parsed UnicodeCharInfo objects kept per query type. When it is hit the cache
+                // is simply dropped; re-parsing one chunk entry costs far less than a big resident cache.
+                if (cache.Count >= MaxCachedPerType)
+                    cache.Clear();
 
-        private static bool SkipToNum(this XmlReader reader, int charNum)
-        {
-            while (reader.ReadToFollowing("char"))
-            {
-                if (reader.NodeType == XmlNodeType.Element && reader.Name == "char" && reader.HasAttributes && reader.GetAttribute("cp") == $"{charNum:X4}")
-                    return true;
-                reader.Skip();
+                // Set the cache
+                cache[charNum] = charInfo;
+                return charInfo;
             }
-            return false;
         }
 
         private static UnicodeCharInfo ProcessInfo(XmlReader reader)

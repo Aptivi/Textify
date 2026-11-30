@@ -7,6 +7,7 @@
   <Folder Name="/Private/" />
   <Folder Name="/Private/Demos/">
     <Project Path="private/Textify.Demos.Offline/Textify.Demos.Offline.csproj" />
+    <Project Path="private/Textify.UnicodeChunker/Textify.UnicodeChunker.csproj" Id="4b3a9aa1-c91b-4e1e-9ccd-efab686ddf44" />
   </Folder>
   <Folder Name="/Private/Generators/">
     <Project Path="private/Textify.CharArrayGen/Textify.CharArrayGen.csproj" />
